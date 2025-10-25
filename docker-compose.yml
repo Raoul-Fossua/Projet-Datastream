@@ -1,41 +1,98 @@
+version: "3.9"
+
 services:
   zookeeper:
-    image: confluentinc/cp-zookeeper:7.6.1
-    environment: { ZOOKEEPER_CLIENT_PORT: 2181 }
+    image: bitnami/zookeeper:3.9
+    environment:
+      - ZOO_ENABLE_AUTH=no
+    ports: ["2181:2181"]
+
   kafka:
-    image: confluentinc/cp-kafka:7.6.1
+    image: bitnami/kafka:3.7
     depends_on: [zookeeper]
     environment:
-      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
-      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
-      KAFKA_BROKER_ID: 1
-      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      - KAFKA_CFG_ZOOKEEPER_CONNECT=zookeeper:2181
+      - KAFKA_CFG_LISTENERS=PLAINTEXT://:9092
+      - KAFKA_CFG_ADVERTISED_LISTENERS=PLAINTEXT://kafka:9092
+      - ALLOW_PLAINTEXT_LISTENER=yes
+    command: >
+      bash -lc "
+      /opt/bitnami/scripts/kafka/run.sh &
+      pid=$$!
+      sleep 8 &&
+      kafka-topics.sh --create --if-not-exists --bootstrap-server kafka:9092 --topic rides_raw --replication-factor 1 --partitions 1 &&
+      kafka-topics.sh --create --if-not-exists --bootstrap-server kafka:9092 --topic rides_result --replication-factor 1 --partitions 1 &&
+      wait $pid
+      "
     ports: ["9092:9092"]
+
   elasticsearch:
-    image: docker.elastic.co/elasticsearch/elasticsearch:8.14.3
+    image: docker.elastic.co/elasticsearch/elasticsearch:${ELASTIC_VERSION}
     environment:
-      discovery.type: single-node
-      xpack.security.enabled: "false"
-    ulimits: { memlock: { soft: -1, hard: -1 } }
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - ES_JAVA_OPTS=-Xms1g -Xmx1g
+    ulimits:
+      memlock: { soft: -1, hard: -1 }
     ports: ["9200:9200"]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200 >/dev/null"]
+      interval: 15s
+      timeout: 5s
+      retries: 20
+
   kibana:
-    image: docker.elastic.co/kibana/kibana:8.14.3
-    environment: { ELASTICSEARCH_HOSTS: '["http://elasticsearch:9200"]' }
+    image: docker.elastic.co/kibana/kibana:${ELASTIC_VERSION}
     depends_on: [elasticsearch]
+    environment:
+      - ELASTICSEARCH_HOSTS=http://elasticsearch:9200
     ports: ["5601:5601"]
-  airflow:
-  image: apache/airflow:2.9.2
-  environment:
-    AIRFLOW__CORE__LOAD_EXAMPLES: "False"
-    AIRFLOW__CORE__EXECUTOR: LocalExecutor
-    AIRFLOW__WEBSERVER__RBAC: "True"
-    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "False"
-    GOOGLE_APPLICATION_CREDENTIALS: /opt/airflow/gcp-sa.json
-  volumes:
-    - ./dags:/opt/airflow/dags
-    - ./.env:/opt/airflow/.env
-    - ./gcp-sa.json:/opt/airflow/gcp-sa.json:ro   # ⬅️ ajoute ceci
-  command: standalone
-  ports: ["8080:8080"]
-  depends_on: [kafka]
+
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    ports: ["5432:5432"]
+
+  redis:
+    image: redis:7
+    ports: ["6379:6379"]
+
+  airflow-webserver:
+    image: apache/airflow:2.10.2
+    depends_on: [postgres, redis]
+    environment:
+      - AIRFLOW__CORE__EXECUTOR=LocalExecutor
+      - AIRFLOW__DATABASE__SQL_ALCHEMY_CONN=postgresql+psycopg2://airflow:airflow@postgres:5432/airflow
+      - AIRFLOW__WEBSERVER__DEFAULT_UI_TIMEZONE=Europe/Paris
+    user: "${AIRFLOW_UID:-1000}:0"
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - ./airflow/requirements.txt:/opt/airflow/requirements.txt
+    entrypoint: ["/bin/bash","-lc"]
+    command: >
+      "pip install --no-cache-dir -r /opt/airflow/requirements.txt &&
+       airflow db migrate &&
+       airflow users create --username admin --password admin --firstname A --lastname D --role Admin --email a@d.fr || true &&
+       airflow webserver"
+    ports: ["8081:8080"]
+
+  airflow-scheduler:
+    image: apache/airflow:2.10.2
+    depends_on: [airflow-webserver]
+    environment:
+      - AIRFLOW__CORE__EXECUTOR=LocalExecutor
+      - AIRFLOW__DATABASE__SQL_ALCHEMY_CONN=postgresql+psycopg2://airflow:airflow@postgres:5432/airflow
+    user: "${AIRFLOW_UID:-1000}:0"
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+    command: ["airflow","scheduler"]
+
+  producer:
+    build: ./producer
+    depends_on: [kafka]
+    environment:
+      - KAFKA_BOOTSTRAP=kafka:9092
+    command: ["python","/app/producer_seed.py"]
