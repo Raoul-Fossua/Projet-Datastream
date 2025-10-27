@@ -1,98 +1,137 @@
-version: "3.9"
-
 services:
-  zookeeper:
-    image: bitnami/zookeeper:3.9
-    environment:
-      - ZOO_ENABLE_AUTH=no
-    ports: ["2181:2181"]
-
-  kafka:
-    image: bitnami/kafka:3.7
-    depends_on: [zookeeper]
-    environment:
-      - KAFKA_CFG_ZOOKEEPER_CONNECT=zookeeper:2181
-      - KAFKA_CFG_LISTENERS=PLAINTEXT://:9092
-      - KAFKA_CFG_ADVERTISED_LISTENERS=PLAINTEXT://kafka:9092
-      - ALLOW_PLAINTEXT_LISTENER=yes
-    command: >
-      bash -lc "
-      /opt/bitnami/scripts/kafka/run.sh &
-      pid=$$!
-      sleep 8 &&
-      kafka-topics.sh --create --if-not-exists --bootstrap-server kafka:9092 --topic rides_raw --replication-factor 1 --partitions 1 &&
-      kafka-topics.sh --create --if-not-exists --bootstrap-server kafka:9092 --topic rides_result --replication-factor 1 --partitions 1 &&
-      wait $pid
-      "
-    ports: ["9092:9092"]
-
-  elasticsearch:
-    image: docker.elastic.co/elasticsearch/elasticsearch:${ELASTIC_VERSION}
-    environment:
-      - discovery.type=single-node
-      - xpack.security.enabled=false
-      - ES_JAVA_OPTS=-Xms1g -Xmx1g
-    ulimits:
-      memlock: { soft: -1, hard: -1 }
-    ports: ["9200:9200"]
-    healthcheck:
-      test: ["CMD-SHELL", "curl -sf http://localhost:9200 >/dev/null"]
-      interval: 15s
-      timeout: 5s
-      retries: 20
-
-  kibana:
-    image: docker.elastic.co/kibana/kibana:${ELASTIC_VERSION}
-    depends_on: [elasticsearch]
-    environment:
-      - ELASTICSEARCH_HOSTS=http://elasticsearch:9200
-    ports: ["5601:5601"]
-
   postgres:
     image: postgres:16
+    container_name: postgres
     environment:
       POSTGRES_USER: airflow
       POSTGRES_PASSWORD: airflow
       POSTGRES_DB: airflow
     ports: ["5432:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U airflow -d airflow"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
 
   redis:
     image: redis:7
+    container_name: redis
     ports: ["6379:6379"]
+
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.4
+    container_name: zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: "2181"
+      ZOOKEEPER_TICK_TIME: "2000"
+    ports: ["2181:2181"]
+
+  kafka:
+    image: confluentinc/cp-kafka:7.5.4
+    container_name: kafka
+    depends_on: [zookeeper]
+    ports: ["9092:9092"]
+    environment:
+      KAFKA_BROKER_ID: "1"
+      KAFKA_ZOOKEEPER_CONNECT: "zookeeper:2181"
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "PLAINTEXT:PLAINTEXT"
+      KAFKA_LISTENERS: "PLAINTEXT://0.0.0.0:9092"
+      KAFKA_ADVERTISED_LISTENERS: "PLAINTEXT://kafka:9092"
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: "1"
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: "1"
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: "0"
+
+  # Optionnel (si tu les utilises)
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.15.0
+    container_name: elasticsearch
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - ES_JAVA_OPTS=-Xms512m -Xmx512m
+    ports: ["9200:9200"]
+    volumes:
+      - elastic_data:/usr/share/elasticsearch/data
+
+  kibana:
+    image: docker.elastic.co/kibana/kibana:8.15.0
+    container_name: kibana
+    depends_on: [elasticsearch]
+    environment:
+      - ELASTICSEARCH_HOSTS=http://elasticsearch:9200
+    ports: ["5601:5601"]
+
+  airflow-init:
+    image: apache/airflow:2.10.2
+    container_name: airflow-init
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres:5432/airflow
+      AIRFLOW__CORE__FERNET_KEY: "J7zQHqk4v3qP5w5mU8u3S0G0Kq4sDq5_9qF2F2lL8fQ="
+      AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+      AIRFLOW_CONN_KAFKA_DEFAULT: "kafka:///?bootstrap.servers=kafka%3A9092&group.id=airflow-smoke"
+      _PIP_ADDITIONAL_REQUIREMENTS: "-r /opt/airflow/requirements.txt"
+    command: >
+      bash -lc "
+      mkdir -p /opt/airflow/dags /opt/airflow/plugins /opt/airflow/logs &&
+      airflow db init -y || yes | airflow db init;
+      airflow users create --username admin --password admin
+        --firstname Admin --lastname User --role Admin --email admin@example.com || true
+      "
+    volumes:
+      - ./dags:/opt/airflow/dags
+      - ./plugins:/opt/airflow/plugins
+      - airflow_logs:/opt/airflow/logs       # <- volume nommé (pas de bind host)
+      - ./requirements.txt:/opt/airflow/requirements.txt:ro
 
   airflow-webserver:
     image: apache/airflow:2.10.2
-    depends_on: [postgres, redis]
+    container_name: airflow-webserver
+    depends_on:
+      postgres:
+        condition: service_healthy
     environment:
-      - AIRFLOW__CORE__EXECUTOR=LocalExecutor
-      - AIRFLOW__DATABASE__SQL_ALCHEMY_CONN=postgresql+psycopg2://airflow:airflow@postgres:5432/airflow
-      - AIRFLOW__WEBSERVER__DEFAULT_UI_TIMEZONE=Europe/Paris
-    user: "${AIRFLOW_UID:-1000}:0"
-    volumes:
-      - ./airflow/dags:/opt/airflow/dags
-      - ./airflow/requirements.txt:/opt/airflow/requirements.txt
-    entrypoint: ["/bin/bash","-lc"]
-    command: >
-      "pip install --no-cache-dir -r /opt/airflow/requirements.txt &&
-       airflow db migrate &&
-       airflow users create --username admin --password admin --firstname A --lastname D --role Admin --email a@d.fr || true &&
-       airflow webserver"
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres:5432/airflow
+      AIRFLOW__CORE__FERNET_KEY: "J7zQHqk4v3qP5w5mU8u3S0G0Kq4sDq5_9qF2F2lL8fQ="
+      AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+      AIRFLOW_CONN_KAFKA_DEFAULT: "kafka:///?bootstrap.servers=kafka%3A9092&group.id=airflow-smoke"
+      _PIP_ADDITIONAL_REQUIREMENTS: "-r /opt/airflow/requirements.txt"
+    command: webserver
     ports: ["8081:8080"]
+    volumes:
+      - ./dags:/opt/airflow/dags
+      - ./plugins:/opt/airflow/plugins
+      - airflow_logs:/opt/airflow/logs       # <- volume nommé
+      - ./requirements.txt:/opt/airflow/requirements.txt:ro
 
   airflow-scheduler:
     image: apache/airflow:2.10.2
-    depends_on: [airflow-webserver]
+    container_name: airflow-scheduler
+    depends_on:
+      postgres:
+        condition: service_healthy
     environment:
-      - AIRFLOW__CORE__EXECUTOR=LocalExecutor
-      - AIRFLOW__DATABASE__SQL_ALCHEMY_CONN=postgresql+psycopg2://airflow:airflow@postgres:5432/airflow
-    user: "${AIRFLOW_UID:-1000}:0"
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres:5432/airflow
+      AIRFLOW__CORE__FERNET_KEY: "J7zQHqk4v3qP5w5mU8u3S0G0Kq4sDq5_9qF2F2lL8fQ="
+      AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+      AIRFLOW_CONN_KAFKA_DEFAULT: "kafka:///?bootstrap.servers=kafka%3A9092&group.id=airflow-smoke"
+      _PIP_ADDITIONAL_REQUIREMENTS: "-r /opt/airflow/requirements.txt"
+    command: scheduler
     volumes:
-      - ./airflow/dags:/opt/airflow/dags
-    command: ["airflow","scheduler"]
+      - ./dags:/opt/airflow/dags
+      - ./plugins:/opt/airflow/plugins
+      - airflow_logs:/opt/airflow/logs       # <- volume nommé
+      - ./requirements.txt:/opt/airflow/requirements.txt:ro
 
-  producer:
-    build: ./producer
-    depends_on: [kafka]
-    environment:
-      - KAFKA_BOOTSTRAP=kafka:9092
-    command: ["python","/app/producer_seed.py"]
+volumes:
+  postgres_data:
+  elastic_data:
+  airflow_logs: {}
